@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+
 import subprocess
 import psutil
 import requests
@@ -7,6 +8,7 @@ import time
 import os
 import socket
 import ssl
+import logging
 from websocket import create_connection
 from urllib.parse import urlparse
 
@@ -15,13 +17,11 @@ try:
 except Exception:
 	load_dotenv = None
 
-
 STATE_FILE_DEFAULT = "/var/tmp/monitor_state.json"
 SILENCE_FILE_DEFAULT = "/etc/monitor.silence"
 
 
 def _load_env():
-	# Load .env from the script directory if python-dotenv is installed
 	if load_dotenv:
 		script_dir = os.path.dirname(os.path.abspath(__file__))
 		load_dotenv(os.path.join(script_dir, ".env"), override=False)
@@ -30,7 +30,7 @@ def _load_env():
 
 def _env(name, default=None):
 	v = os.getenv(name)
-	return v if v is not None and v != "" else default
+	return v if v not in (None, "") else default
 
 
 def _env_int(name, default):
@@ -67,13 +67,49 @@ def _split_csv(value):
 	return [p for p in parts if p]
 
 
+def setup_logging(debug, log_dir):
+	os.makedirs(log_dir, exist_ok=True)
+
+	log_file = os.path.join(log_dir, "monitor.log")
+	debug_file = os.path.join(log_dir, "monitor-debug.log")
+
+	level = logging.DEBUG if debug else logging.INFO
+
+	logger = logging.getLogger()
+	logger.setLevel(level)
+	logger.handlers.clear()
+
+	fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
+
+	fh = logging.FileHandler(log_file)
+	fh.setLevel(logging.INFO)
+	fh.setFormatter(fmt)
+
+	dh = logging.FileHandler(debug_file)
+	dh.setLevel(logging.DEBUG)
+	dh.setFormatter(fmt)
+
+	sh = logging.StreamHandler()
+	sh.setLevel(level)
+	sh.setFormatter(fmt)
+
+	logger.addHandler(fh)
+	logger.addHandler(dh)
+	logger.addHandler(sh)
+
+	logging.info("Monitor started")
+	logging.info(f"Debug mode: {debug}")
+
+
 def hostname():
 	return socket.gethostname()
 
 
 def send_telegram(bot_token, chat_id, message):
 	if not bot_token or not chat_id:
+		logging.warning("Telegram BOT_TOKEN or CHAT_ID missing, skip send.")
 		return
+
 	url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
 	payload = {
 		"chat_id": chat_id,
@@ -82,8 +118,8 @@ def send_telegram(bot_token, chat_id, message):
 	}
 	try:
 		requests.post(url, json=payload, timeout=5)
-	except Exception:
-		pass
+	except Exception as e:
+		logging.error(f"Telegram send failed: {e}")
 
 
 def load_state(state_file):
@@ -91,7 +127,8 @@ def load_state(state_file):
 		try:
 			with open(state_file, "r") as f:
 				return json.load(f)
-		except Exception:
+		except Exception as e:
+			logging.error(f"Failed to load state file: {e}")
 			return {}
 	return {}
 
@@ -100,8 +137,8 @@ def save_state(state_file, state):
 	try:
 		with open(state_file, "w") as f:
 			json.dump(state, f)
-	except Exception:
-		pass
+	except Exception as e:
+		logging.error(f"Failed to save state file: {e}")
 
 
 def get_display_url(url):
@@ -111,59 +148,25 @@ def get_display_url(url):
 
 # ================= SERVICE CHECK =================
 
-def check_service_active(service):
+def check_service(service):
 	r = subprocess.run(
 		["systemctl", "is-active", service],
 		stdout=subprocess.PIPE,
 		stderr=subprocess.PIPE,
 		text=True
 	)
-	return r.stdout.strip() == "active"
+	active = r.stdout.strip() == "active"
+	logging.debug(f"service={service} active={active} stdout={r.stdout.strip()} stderr={r.stderr.strip()}")
+	return active
 
 
 def confirm_service_down(service, delay_seconds):
+	logging.debug(f"service={service} recheck in {delay_seconds}s")
 	time.sleep(delay_seconds)
-	return not check_service_active(service)
+	return not check_service(service)
 
 
-# ================= HTTP CHECK =================
-
-def check_http(url, check_type="status", timeout=5):
-	"""
-	check_type:
-	  - status: only status_code == 200
-	  - json: status_code == 200 and JSON contains expected keys: status=ok, db=ok
-	"""
-	try:
-		r = requests.get(url, timeout=timeout)
-		if r.status_code != 200:
-			return False
-
-		if check_type == "json":
-			try:
-				data = r.json()
-			except Exception:
-				return False
-			return data.get("status") == "ok" and data.get("db") == "ok"
-
-		return True
-	except Exception:
-		return False
-
-
-# ================= WEBSOCKET CHECK =================
-
-def check_websocket(url, timeout=5, insecure_tls=True):
-	try:
-		sslopt = {"cert_reqs": ssl.CERT_NONE} if insecure_tls else {}
-		ws = create_connection(url, timeout=timeout, sslopt=sslopt)
-		ws.close()
-		return True
-	except Exception:
-		return False
-
-
-# ================= SYSTEM CHECKS =================
+# ================= DISK / CPU / MEM / IOPS =================
 
 def check_disk(disk_threshold):
 	alerts = []
@@ -176,11 +179,13 @@ def check_disk(disk_threshold):
 			continue
 		try:
 			usage = psutil.disk_usage(p.mountpoint)
+			logging.debug(f"disk mount={p.mountpoint} usage={usage.percent}%")
 			if usage.percent >= disk_threshold:
 				alerts.append(f"{p.mountpoint} ({usage.percent}%)")
 		except PermissionError:
 			continue
-		except Exception:
+		except Exception as e:
+			logging.debug(f"disk mount={p.mountpoint} error={e}")
 			continue
 	return alerts
 
@@ -209,38 +214,49 @@ def get_iops():
 	return (io2.read_count - io1.read_count) + (io2.write_count - io1.write_count)
 
 
+# ================= HTTP / WS =================
+
+def check_http(url, check_type="status", timeout=5):
+	try:
+		r = requests.get(url, timeout=timeout)
+		logging.debug(f"http url={url} code={r.status_code}")
+		if r.status_code != 200:
+			return False
+
+		if check_type == "json":
+			try:
+				data = r.json()
+				logging.debug(f"http json url={url} data={data}")
+			except Exception as e:
+				logging.debug(f"http json parse failed url={url} err={e}")
+				return False
+			return data.get("status") == "ok" and data.get("db") == "ok"
+
+		return True
+	except Exception as e:
+		logging.debug(f"http failed url={url} err={e}")
+		return False
+
+
+def check_websocket(url, timeout=5, insecure_tls=True):
+	try:
+		sslopt = {"cert_reqs": ssl.CERT_NONE} if insecure_tls else {}
+		ws = create_connection(url, timeout=timeout, sslopt=sslopt)
+		ws.close()
+		return True
+	except Exception as e:
+		logging.debug(f"ws failed url={url} err={e}")
+		return False
+
+
 # ================= CONFIG PARSING =================
 
-def parse_http_sites_json(env_value):
-	"""
-	Expected format:
-	  HTTP_SITES_JSON=https://a/health,https://b/health
-	"""
-	urls = _split_csv(env_value)
-	return [{"url": u, "type": "json"} for u in urls]
-
-
-def parse_http_sites_status(env_value):
-	"""
-	Expected format:
-	  HTTP_SITES_STATUS=https://a,https://b
-	"""
-	urls = _split_csv(env_value)
-	return [{"url": u, "type": "status"} for u in urls]
-
-
 def parse_http_sites_unified(env_value):
-	"""
-	Optional unified format:
-	  HTTP_SITES=type|url,type|url
-	Example:
-	  HTTP_SITES=json|https://x/health,status|https://y
-	"""
+	# HTTP_SITES=json|https://x/health,status|https://y
 	sites = []
 	items = _split_csv(env_value)
 	for item in items:
 		if "|" not in item:
-			# default to status if type omitted
 			sites.append({"url": item, "type": "status"})
 			continue
 		t, u = item.split("|", 1)
@@ -256,6 +272,10 @@ def parse_http_sites_unified(env_value):
 def main():
 	_load_env()
 
+	debug = _env_bool("DEBUG", False)
+	log_dir = _env("LOG_DIR", "/datastore/bot/logs")
+	setup_logging(debug, log_dir)
+
 	bot_token = _env("BOT_TOKEN")
 	chat_id = _env("CHAT_ID")
 
@@ -263,6 +283,7 @@ def main():
 	silence_file = _env("SILENCE_FILE", SILENCE_FILE_DEFAULT)
 
 	if os.path.exists(silence_file):
+		logging.info("Silence file present, exiting.")
 		return
 
 	# thresholds
@@ -275,7 +296,7 @@ def main():
 	iops_threshold = _env_float("IOPS_THRESHOLD", 0.9)
 	iops_sustain_minutes = _env_int("IOPS_SUSTAIN_MINUTES", 3)
 
-	# service confirmation
+	# service confirmation delay
 	recheck_delay = _env_int("RECHECK_DELAY", 5)
 
 	# timeouts
@@ -283,24 +304,25 @@ def main():
 	ws_timeout = _env_int("WS_TIMEOUT", 5)
 	ws_insecure_tls = _env_bool("WS_INSECURE_TLS", True)
 
-	services = _split_csv(_env("SERVICES", ""))
+	services = _split_csv(_env("SERVICES", ""))  # required to monitor services
 	websockets = _split_csv(_env("WEBSOCKETS", ""))
 
-	# HTTP sites from either unified or split config
+	# HTTP sites
 	http_sites = []
 	unified = _env("HTTP_SITES", "")
 	if unified:
 		http_sites.extend(parse_http_sites_unified(unified))
 	else:
-		http_sites.extend(parse_http_sites_json(_env("HTTP_SITES_JSON", "")))
-		http_sites.extend(parse_http_sites_status(_env("HTTP_SITES_STATUS", "")))
+		# split lists for backward compatibility
+		http_sites.extend([{"url": u, "type": "json"} for u in _split_csv(_env("HTTP_SITES_JSON", ""))])
+		http_sites.extend([{"url": u, "type": "status"} for u in _split_csv(_env("HTTP_SITES_STATUS", ""))])
 
 	state = load_state(state_file)
 	new_state = {}
 
 	# -------- SERVICES --------
 	for svc in services:
-		up = check_service_active(svc)
+		up = check_service(svc)
 		key = f"svc_{svc}"
 
 		if not up:
@@ -309,7 +331,6 @@ def main():
 				send_telegram(bot_token, chat_id, f"❌ *Service DOWN*: `{svc}`")
 				new_state[key] = False
 			else:
-				# restart window or recovered
 				new_state[key] = True
 		else:
 			if not state.get(key, True):
@@ -318,7 +339,7 @@ def main():
 
 	# -------- HTTP SITES --------
 	for site in http_sites:
-		url = site.get("url", "").strip()
+		url = (site.get("url") or "").strip()
 		if not url:
 			continue
 		check_type = (site.get("type") or "status").strip().lower()
@@ -415,6 +436,7 @@ def main():
 		send_telegram(bot_token, chat_id, "✅ *IOPS normalized*")
 
 	save_state(state_file, new_state)
+	logging.info("Cycle completed")
 
 
 if __name__ == "__main__":
