@@ -1,0 +1,8 @@
+services:
+  monitor-bot:
+    build: .
+    env_file:
+      - .env
+    restart: unless-stopped
+    command: >
+      sh -c "while true; do python /app/monitor.py; sleep 60; done"

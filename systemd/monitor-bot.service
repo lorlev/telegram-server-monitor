@@ -1,0 +1,14 @@
+[Unit]
+Description=Monitor Bot runner (runs monitor.py every minute)
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/datastore/bot
+ExecStart=/bin/sh -c '/datastore/bot/venv/bin/python /datastore/bot/monitor.py >> /datastore/bot/logs/monitor.log 2>&1; sleep 60'
+Restart=always
+RestartSec=1
+User=root
+
+[Install]
+WantedBy=multi-user.target
